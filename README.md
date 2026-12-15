@@ -1,0 +1,109 @@
+# soyal-logger
+
+A macOS background service that receives the punch (打卡) and access events a **SOYAL E-series** access controller pushes over the network. It saves them to a folder you choose as daily CSV files.
+
+```
+SOYAL controller ──TCP 8031 (Text mode)──▶ Mac: soyal-logger ──▶ <folder>/records/2025-01-06.csv
+                                                               <folder>/raw/2025-01-06.log
+```
+
+- Uses only the Python standard library, with no other dependencies.
+- Decodes card, fingerprint and PIN events: time, user number, card, alias (UTF-8 or Big5), and event type.
+- Keeps every received byte in a raw log, so records can be rebuilt later.
+- If the Mac is offline, the controller holds its events and delivers them when it can connect again.
+
+## Install (Homebrew)
+
+```bash
+brew install eoleedi/tap/soyal-logger
+soyal-logger --init --output-dir ~/SoyalData     # choose where the files go
+brew services start soyal-logger
+```
+
+To change the folder later:
+
+```bash
+soyal-logger --init --output-dir /path/to/folder
+brew services restart soyal-logger
+```
+
+| | |
+|---|---|
+| config | `~/.config/soyal-logger/config.json` |
+| log | `$(brew --prefix)/var/log/soyal-logger.log` |
+
+Without Homebrew, `./install.sh --output ~/SoyalData` installs the same service as a launchd agent using macOS's own `/usr/bin/python3`. To run it from boot without anyone logged in, use `sudo ./install.sh --system …`. To remove it, run `./install.sh --uninstall`.
+
+## Controller setup
+
+On the controller's web page, open **Network Setting**:
+
+| Field | Value |
+|---|---|
+| Message Server IP **1st** | the Mac's IP address, e.g. `192.0.2.10` |
+| Message Port **1st** | `8031` (Text mode: one-way, no acknowledgement needed) |
+| Message Server IP 2nd / Port 2nd | optional backup server, or `0.0.0.0` / `0` |
+
+Press **Update**; the controller restarts. The controller only sends to the **1st** server. Give the Mac a fixed IP address, either a DHCP reservation or a wired connection. If the Mac's address changes, for example because it joins another Wi-Fi network, events stop arriving.
+
+When macOS asks whether Python may accept incoming connections, click **Allow**.
+
+Writing to Desktop, Documents, Downloads or iCloud Drive from a background service needs Full Disk Access for Python. A folder such as `~/SoyalData` avoids that.
+
+## Output
+
+`records/YYYY-MM-DD.csv` is UTF-8 with a byte-order mark, so Excel shows Chinese names correctly. There is one row per event:
+
+| column | example | meaning |
+|---|---|---|
+| received_at | 2025-01-06T08:59:31 | when the Mac received it |
+| event_time | 2025-01-06T08:59:30 | the controller's timestamp |
+| node / sub_code | 1 / 17 | Node ID; sub code 17 = E-series controller, 1–16 = a door on a multi-door controller, 18 = WG |
+| function_code / event_code / event_name | 0x27 / M39 / Access by FingerPrint | event type (M11 card, M28 PIN, M39 fingerprint, M17 alarm, M24 power on, …) |
+| user_address | 12 | user number on the controller |
+| card_uid / card | 00000000D4B81403 / 54456:05123 | card UID, and the same card as `site:card` (empty when no card was used) |
+| alias | Sammi | user alias stored on the controller |
+| door | 0 | the `(n)` field of the message (meaning not confirmed) |
+| raw | `25'01/06 08:59:30 [001.17:27](0)…` | the message exactly as received |
+
+`raw/YYYY-MM-DD.log` keeps every byte received, with a timestamp and the sender. After you update the decoder, rebuild `records/` with `soyal-logger --redecode`.
+
+## Configuration
+
+`soyal-logger --init` writes `~/.config/soyal-logger/config.json`. You can edit it directly; the example below shows the defaults:
+
+```jsonc
+{
+  "listen_host": "0.0.0.0",
+  "port": 8031,
+  "output_dir": "~/SoyalData",
+  "formats": ["csv"],                     // "csv", "jsonl", or both
+  "text_encodings": ["utf-8", "cp950"],   // cp950 = Big5
+  "event_names": {"0x27": "指紋"},         // optional labels by function code
+  "ack_hex": "",                          // HEX mode only (ports other than 8031)
+  "http_response": true,
+  "idle_timeout_sec": 0
+}
+```
+
+`--output-dir` and `--port`, or the environment variables `SOYAL_LOGGER_OUTPUT_DIR` and `SOYAL_LOGGER_CONFIG`, override the config file for a single run.
+
+## Other commands
+
+```bash
+soyal-logger --show-config                      # effective settings
+soyal-logger --self-test                        # decoder tests
+soyal-logger --text --decode "21'05/12 13:38:54 [001.17:0B](0)00000000D4B81403 rSammi (M11)Normal Access"
+soyal-logger --decode "7E 21 00 18 01 …"        # HEX-mode frame
+```
+
+## Message formats
+
+- **Text mode (port 8031):** one line per event, ending in `\n`:
+  - card: `21'05/12 13:38:54 [001.17:0B](0)00000000D4B81403 rSammi   (M11)Normal Access` (from SOYAL's *Active Message Sending Example*)
+  - fingerprint: ``25'01/06 08:59:30 [001.17:27](0)65535:65535     `00012` (M39)Access by FingerPrint``
+- **HEX mode (other ports):** `7E LEN DATA… XOR SUM`, where `XOR = FF ^ DATA…` and `SUM = (DATA… + XOR) & FF`. The event layout is `DEST FUNC NODE SEC MIN HOUR DOW DAY MON YEAR SUB UADDR(2) TAG…`. This mode expects an acknowledgement that isn't documented publicly, so use Text mode.
+
+## License
+
+MIT
