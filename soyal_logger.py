@@ -45,6 +45,7 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 
 VERSION = "0.3.0"
 
@@ -824,7 +825,13 @@ def install_menubar(config_path, uninstall=False):
                        "RunAtLoad": True, "KeepAlive": {"SuccessfulExit": False},
                        "LimitLoadToSessionType": "Aqua", "ProcessType": "Interactive",
                        "StandardErrorPath": os.path.expanduser("~/Library/Logs/soyal-logger-menubar.log")}, f)
-    rc = subprocess.call(["launchctl", "bootstrap", "gui/%d" % uid, plist])
+    # bootout returns before the old job is fully gone; bootstrap then fails with error 5
+    for attempt in range(5):
+        rc = subprocess.call(["launchctl", "bootstrap", "gui/%d" % uid, plist],
+                             stderr=subprocess.DEVNULL if attempt < 4 else None)
+        if rc == 0:
+            break
+        time.sleep(1)
     if rc != 0:
         print("wrote %s; it starts at the next login (could not start it now)" % plist)
     else:
