@@ -9,7 +9,7 @@
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.eoleedi.SoyalLogger</string>
+	<string>io.github.eoleedi.soyallogger</string>
 	<key>CFBundleName</key>
 	<string>Soyal Logger</string>
 	<key>CFBundlePackageType</key>
