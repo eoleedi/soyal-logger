@@ -4,10 +4,11 @@
 // `soyal-logger --status --json`, and posts a notification when it stops,
 // fails to start, can't save, or this Mac's IP address changes.
 //
-// Build:  swiftc -O -o SoyalLoggerMenu SoyalLoggerMenu.swift
-// Run:    SoyalLoggerMenu [--soyal-logger PATH] [--config PATH] [--once]
+// Build:  scripts/build-app.sh  (SoyalLogger.app and a zip for the Homebrew cask)
+// Run:    SoyalLoggerMenu [--soyal-logger PATH] [--config PATH] [--once] [--test-notification]
 
 import AppKit
+import ServiceManagement
 import UserNotifications
 
 struct Report: Decodable {
@@ -135,6 +136,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     var useBanners = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // one icon only: a second launch (Finder, Spotlight, login) just quits
+        let me = ProcessInfo.processInfo.processIdentifier
+        if !testNotification, let id = Bundle.main.bundleIdentifier,
+           NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: { $0.processIdentifier != me }) {
+            logErr("already running; quitting this copy")
+            NSApp.terminate(nil)
+            return
+        }
+        // first launch: open at login by default (the user can turn it off in the menu)
+        if !testNotification && !UserDefaults.standard.bool(forKey: "LoginItemConfigured") {
+            UserDefaults.standard.set(true, forKey: "LoginItemConfigured")
+            setOpenAtLogin(true)
+        }
         // start next to the clock: new icons otherwise go to the far left, under the notch on MacBooks
         UserDefaults.standard.register(defaults: ["NSStatusItem Preferred Position SoyalLogger": 230])
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -276,6 +290,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func addCommonItems(_ menu: NSMenu) {
         menu.addItem(action(L("Check Now", "立即檢查"), #selector(checkNow), key: ""))
         menu.addItem(action(L("Send Test Notification", "傳送測試通知"), #selector(sendTest), key: ""))
+        let login = action(L("Open at Login", "登入時開啟"), #selector(toggleOpenAtLogin), key: "")
+        login.state = openAtLogin ? .on : .off
+        menu.addItem(login)
         if !useBanners {
             menu.addItem(action(L("Turn On Notifications…", "開啟通知…"), #selector(openNotificationSettings), key: ""))
         }
@@ -327,6 +344,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     @objc func checkNow() { refresh() }
 
+    var openAtLogin: Bool { SMAppService.mainApp.status == .enabled }
+
+    func setOpenAtLogin(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            logErr("open at login " + (on ? "on" : "off"))
+        } catch {
+            logErr("open at login could not be changed: \(error.localizedDescription)")
+        }
+    }
+
+    @objc func toggleOpenAtLogin() { setOpenAtLogin(!openAtLogin) }
+
     @objc func openNotificationSettings() {
         let id = Bundle.main.bundleIdentifier ?? ""
         let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)")!
@@ -343,9 +373,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     @objc func quit() { NSApp.terminate(nil) }
 }
 
+let logURL = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Logs/soyal-logger-menubar.log")
+
 func logErr(_ s: String) {
     let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-    FileHandle.standardError.write((f.string(from: Date()) + " " + s + "\n").data(using: .utf8)!)
+    let line = (f.string(from: Date()) + " " + s + "\n").data(using: .utf8)!
+    FileHandle.standardError.write(line)
+    if !FileManager.default.fileExists(atPath: logURL.path) {
+        FileManager.default.createFile(atPath: logURL.path, contents: nil)
+    }
+    if let h = try? FileHandle(forWritingTo: logURL) {
+        h.seekToEndOfFile(); h.write(line); try? h.close()
+    }
 }
 
 let app = NSApplication.shared

@@ -38,7 +38,6 @@ import datetime as dt
 import json
 import logging
 import os
-import plistlib
 import re
 import shutil
 import signal
@@ -457,7 +456,6 @@ class Store:
 
 HEARTBEAT_SEC = 30
 STALE_SEC = 120
-MENUBAR_LABEL = "io.github.eoleedi.soyal-logger.menubar"
 
 
 def _now():
@@ -771,17 +769,6 @@ def _brew():
     return None
 
 
-def _install_paths():
-    """(soyal-logger command, menu bar app) for a Homebrew install or a source checkout."""
-    here = os.path.realpath(os.path.abspath(sys.argv[0] if sys.argv[0].endswith("soyal-logger") else __file__))
-    m = re.match(r"(.*)/Cellar/soyal-logger/[^/]+/", here)
-    if m:
-        opt = os.path.join(m.group(1), "opt", "soyal-logger")
-        return os.path.join(opt, "bin", "soyal-logger"), os.path.join(opt, "SoyalLogger.app")
-    d = os.path.dirname(here)
-    return here, os.path.join(d, "SoyalLogger.app")
-
-
 def restart_service():
     uid = os.getuid()
     # a loaded launchd job (brew services or install.sh): restart it in place
@@ -801,43 +788,6 @@ def restart_service():
         cmd = [brew, "services", "start", "%s/soyal-logger" % tap if tap else "soyal-logger"]
     print(" ".join(cmd))
     return subprocess.call(cmd)
-
-
-def install_menubar(config_path, uninstall=False):
-    uid = os.getuid()
-    plist = os.path.expanduser("~/Library/LaunchAgents/%s.plist" % MENUBAR_LABEL)
-    subprocess.call(["launchctl", "bootout", "gui/%d/%s" % (uid, MENUBAR_LABEL)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if uninstall:
-        if os.path.exists(plist):
-            os.remove(plist)
-        print("menu bar app removed")
-        return 0
-    tool, app = _install_paths()
-    exe = os.path.join(app, "Contents", "MacOS", "SoyalLoggerMenu")
-    if not os.path.exists(exe):
-        raise SystemExit("menu bar app not found at %s" % app)
-    os.makedirs(os.path.dirname(plist), exist_ok=True)
-    with open(plist, "wb") as f:
-        plistlib.dump({"Label": MENUBAR_LABEL,
-                       "ProgramArguments": [exe, "--soyal-logger", tool,
-                                            "--config", os.path.abspath(os.path.expanduser(config_path))],
-                       "RunAtLoad": True, "KeepAlive": {"SuccessfulExit": False},
-                       "LimitLoadToSessionType": "Aqua", "ProcessType": "Interactive",
-                       "StandardErrorPath": os.path.expanduser("~/Library/Logs/soyal-logger-menubar.log")}, f)
-    # bootout returns before the old job is fully gone; bootstrap then fails with error 5
-    for attempt in range(5):
-        rc = subprocess.call(["launchctl", "bootstrap", "gui/%d" % uid, plist],
-                             stderr=subprocess.DEVNULL if attempt < 4 else None)
-        if rc == 0:
-            break
-        time.sleep(1)
-    if rc != 0:
-        print("wrote %s; it starts at the next login (could not start it now)" % plist)
-    else:
-        print("menu bar app installed and started (%s); it starts at every login" % plist)
-    return 0
-
 
 
 # --------------------------------------------------------------------------- server
@@ -1117,9 +1067,6 @@ def main():
     ap.add_argument("--json", action="store_true", help="with --status: print JSON (used by the menu bar app)")
     ap.add_argument("--lang", default="en", choices=sorted(MESSAGES), help="with --status: language")
     ap.add_argument("--restart", action="store_true", help="restart the background service")
-    ap.add_argument("--install-menubar", action="store_true",
-                    help="start the menu bar status app now and at every login")
-    ap.add_argument("--uninstall-menubar", action="store_true", help="remove the menu bar status app")
     ap.add_argument("--version", action="version", version="soyal-logger " + VERSION)
     args = ap.parse_args()
 
@@ -1155,8 +1102,6 @@ def main():
         sys.exit(0 if rep["level"] == "ok" else 1)
     if args.restart:
         sys.exit(restart_service())
-    if args.install_menubar or args.uninstall_menubar:
-        sys.exit(install_menubar(args.config, uninstall=args.uninstall_menubar))
 
     service = not (args.show_config or args.decode or args.redecode)
     spath = status_path_for(args.config)

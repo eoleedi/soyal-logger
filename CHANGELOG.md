@@ -4,7 +4,7 @@
 
 ### Features
 
-- Menu bar app (`soyal-logger --install-menubar`): a fingerprint icon that shows whether punches are being recorded, the last punch, today's count and the controller's last connection, with items to open today's punch file, the data folder and the log, and to restart the service.
+- Menu bar app **Soyal Logger**, installed with `brew install --cask eoleedi/tap/soyal-logger` (macOS 13+, opens at login): a fingerprint icon that shows whether punches are being recorded, the last punch, today's count and the controller's last connection, with items to open today's punch file, the data folder and the log, and to restart the service.
 - Alerts: the icon turns red and a macOS notification appears when the service is not running, failed to start (with the reason), stopped responding or cannot save a punch; orange when this Mac's IP address is no longer the one the controller sends to. A notification also appears when it recovers.
 - `soyal-logger --status` (`--json`, `--lang zh`) and `soyal-logger --restart`.
 - **Send Test Notification** and, when notifications are turned off, **Turn On Notifications…** in the menu; until then alerts are posted through Script Editor. The app logs to `~/Library/Logs/soyal-logger-menubar.log`.

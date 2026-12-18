@@ -126,9 +126,11 @@ The config is checked when soyal-logger starts. An unknown format, such as `"txt
 ### Menu bar app
 
 ```bash
-soyal-logger --install-menubar      # start it now and at every login
-soyal-logger --uninstall-menubar
+brew install --cask eoleedi/tap/soyal-logger    # installs Soyal Logger in /Applications (and the service, if missing)
+open -a "Soyal Logger"
 ```
+
+Open it once; it then opens at every login (**Open at Login** in its menu turns that off). It needs macOS 13 or later. The app is ad-hoc signed, not notarized; the cask removes its quarantine attribute. To build it yourself: `scripts/build-app.sh` (writes `menubar/build/SoyalLogger.app`).
 
 A fingerprint icon in the menu bar means punches are being recorded. Its menu shows the last punch, today's count and when the controller last connected, and has items to open today's punch file, the data folder and the service log, and to restart the service.
 
