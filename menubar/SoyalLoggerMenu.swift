@@ -31,6 +31,7 @@ var toolPath: String? = nil
 var configPath: String? = nil
 var once = false
 var openMenuAfter: Double? = nil      // testing: open the menu by itself after N seconds
+var testNotification = false          // --test-notification: post one notification, report, quit
 do {
     var args = CommandLine.arguments.dropFirst().makeIterator()
     while let a = args.next() {
@@ -39,6 +40,7 @@ do {
         case "--config": configPath = args.next()
         case "--once": once = true
         case "--open-menu-after": openMenuAfter = args.next().flatMap(Double.init)
+        case "--test-notification": testNotification = true
         default: break
         }
     }
@@ -145,9 +147,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-            DispatchQueue.main.async { self.useBanners = granted }
+        center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+            logErr("notifications " + (granted ? "allowed" : "not allowed")
+                   + (error.map { ": \($0.localizedDescription)" } ?? "") + (granted ? "" : "; using osascript"))
+            DispatchQueue.main.async {
+                self.useBanners = granted
+                if testNotification {
+                    self.sendTest()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { NSApp.terminate(nil) }
+                }
+            }
         }
+        if testNotification { return }
         refresh()
         Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.refresh() }
         if let d = openMenuAfter {
@@ -264,6 +275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     func addCommonItems(_ menu: NSMenu) {
         menu.addItem(action(L("Check Now", "立即檢查"), #selector(checkNow), key: ""))
+        menu.addItem(action(L("Send Test Notification", "傳送測試通知"), #selector(sendTest), key: ""))
         menu.addItem(.separator())
         if let v = report?.version { menu.addItem(info("soyal-logger \(v)", small: true)) }
         menu.addItem(action(L("Quit Menu Bar App", "結束選單列程式"), #selector(quit), key: "q"))
@@ -312,7 +324,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     @objc func checkNow() { refresh() }
 
+    @objc func sendTest() {
+        notify(L("Soyal Logger: test notification", "Soyal Logger：測試通知"),
+               L("Alerts will look like this when the service stops or can't save punches.",
+                 "服務停止或無法儲存打卡時，會像這樣通知您。"))
+        logErr("test notification sent via " + (useBanners ? "UserNotifications" : "osascript"))
+    }
+
     @objc func quit() { NSApp.terminate(nil) }
+}
+
+func logErr(_ s: String) {
+    let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    FileHandle.standardError.write((f.string(from: Date()) + " " + s + "\n").data(using: .utf8)!)
 }
 
 let app = NSApplication.shared

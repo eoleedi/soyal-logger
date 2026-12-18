@@ -822,7 +822,8 @@ def install_menubar(config_path, uninstall=False):
                        "ProgramArguments": [exe, "--soyal-logger", tool,
                                             "--config", os.path.abspath(os.path.expanduser(config_path))],
                        "RunAtLoad": True, "KeepAlive": {"SuccessfulExit": False},
-                       "LimitLoadToSessionType": "Aqua", "ProcessType": "Interactive"}, f)
+                       "LimitLoadToSessionType": "Aqua", "ProcessType": "Interactive",
+                       "StandardErrorPath": os.path.expanduser("~/Library/Logs/soyal-logger-menubar.log")}, f)
     rc = subprocess.call(["launchctl", "bootstrap", "gui/%d" % uid, plist])
     if rc != 0:
         print("wrote %s; it starts at the next login (could not start it now)" % plist)

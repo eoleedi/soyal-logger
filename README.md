@@ -140,7 +140,9 @@ The icon turns red, and a macOS notification appears, when:
 
 It turns orange when this Mac's IP address is no longer the one the controller sends to, for example after joining another network. The menu says which address the controller uses and which one the Mac has now.
 
-A problem is reported after two checks in a row (checks run every 15 s), then again every hour while it lasts, and once more when it is fixed. The texts are in Traditional Chinese when the Mac's language is Chinese, otherwise English. Allow notifications for Soyal Logger when macOS asks.
+A problem is reported after two checks in a row (checks run every 15 s), then again every hour while it lasts, and once more when it is fixed. The texts are in Traditional Chinese when the Mac's language is Chinese, otherwise English.
+
+Use **Send Test Notification** in the menu to check that alerts reach you. macOS only lets apps signed with an Apple Developer ID post their own notifications, so the alerts come from **Script Editor**: if none appears, turn on notifications for Script Editor in System Settings → Notifications, preferably with the **Alerts** style so they stay on screen until dismissed. The menu bar app's own messages go to `~/Library/Logs/soyal-logger-menubar.log`.
 
 ### From the command line
 
