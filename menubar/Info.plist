@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.eoleedi.soyal-logger.menubar</string>
+	<string>io.github.eoleedi.SoyalLogger</string>
 	<key>CFBundleName</key>
 	<string>Soyal Logger</string>
 	<key>CFBundleDisplayName</key>
