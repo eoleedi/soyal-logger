@@ -27,6 +27,17 @@ soyal-logger --init --output-dir /path/to/folder
 brew services restart soyal-logger
 ```
 
+### Run at boot
+
+`brew services start` runs the service while you are logged in: it stops when you log out and starts again at your next login. On a Mac that should record punches all the time, run it from boot instead, as the same user, so it also runs when no one is logged in and after a restart or power cut:
+
+```bash
+soyal-logger --start-at-boot     # asks for your password (sudo)
+soyal-logger --start-at-login    # back to running only while you are logged in
+```
+
+The config, data folder and menu bar app stay the same. `soyal-logger --status` says which one is set up. Restarting the boot service (`soyal-logger --restart` or the menu bar app) asks for an administrator password. If the Mac can sleep, turn that off, since a sleeping Mac receives nothing.
+
 | | |
 |---|---|
 | config | `~/.config/soyal-logger/config.json` |

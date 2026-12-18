@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.1 — 2026-12-19
+
+### Features
+
+- `soyal-logger --start-at-boot` runs the Homebrew service from boot as the same user (`sudo brew services start --sudo-service-user`), so punches are received when no one is logged in; `--start-at-login` switches back.
+- `--status` and the menu bar app say whether the service starts at boot or at login, and warn when both are set up.
+- `--restart` and **Restart Service** restart the boot service through the administrator password dialog.
+
+### Fixes
+
+- The Homebrew service no longer passes a config path with the home folder written in; the program finds `~/.config/soyal-logger/config.json` of the user it runs as.
+
 ## 0.3.0 — 2026-12-18
 
 ### Features
