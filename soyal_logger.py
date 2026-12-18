@@ -46,7 +46,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 DEFAULT_CONFIG_PATH = "~/.config/soyal-logger/config.json"
 
@@ -613,6 +613,10 @@ MESSAGES = {
                      "Give this Mac {old} again, or set the controller's Message Server IP to {new}.",
         "unreach_detail": "This Mac has no route to the controller at {ip}. Check its network connection.",
         "recovered": "Error at {t}, since recovered: {msg}",
+        "at_boot": "Starts at boot, even when no one is logged in",
+        "at_login": "Starts when this user logs in; stops at logout",
+        "twice": "The service is set up twice",
+        "twice_detail": "It runs both at login and at boot. Keep one: soyal-logger --start-at-boot (or --start-at-login).",
     },
     "zh": {
         "ok": "正在記錄打卡", "never": "服務尚未啟動過",
@@ -626,6 +630,10 @@ MESSAGES = {
                      "請讓這台 Mac 恢復使用 {old}，或把打卡機的 Message Server IP 改成 {new}。",
         "unreach_detail": "這台 Mac 連不到打卡機 {ip}，請檢查網路連線。",
         "recovered": "{t} 曾發生錯誤，已恢復：{msg}",
+        "at_boot": "開機即啟動，無人登入時也會記錄",
+        "at_login": "此使用者登入時啟動，登出後停止",
+        "twice": "服務設定了兩次",
+        "twice_detail": "登入時與開機時各啟動一份。請只保留一種：soyal-logger --start-at-boot（或 --start-at-login）。",
     },
 }
 
@@ -737,6 +745,11 @@ def status_report(config_path, cfg, lang="en"):
     elif err and (not st.get("last_saved_at") or err.get("time", "") > st["last_saved_at"]):
         bad("error", T["save"], _short_error(err.get("message")))
 
+    jobs = service_jobs()
+    domains = {d.split("/")[0] for d, _ in jobs}
+    if len(domains) > 1:
+        bad("warning", T["twice"], T["twice_detail"])
+
     lc = st.get("last_connection") or {}
     if rep["level"] == "ok" and lc.get("peer") and lc.get("local_ip"):
         host = lc["peer"].rsplit(":", 1)[0]
@@ -755,6 +768,10 @@ def status_report(config_path, cfg, lang="en"):
         rep["lines"].append(T["ctrl"].format(t=_short_time(lc.get("time")), ip=lc.get("peer", "").rsplit(":", 1)[0]))
     if rep["level"] != "error" or st.get("state") == "running":
         rep["lines"].append(T["since"].format(port=st.get("port"), t=_short_time(st.get("started_at"))))
+    if "system" in domains:
+        rep["lines"].append(T["at_boot"])
+    elif domains:
+        rep["lines"].append(T["at_login"])
     if rep["level"] == "ok" and err:
         rep["lines"].append(T["recovered"].format(t=_short_time(err.get("time")), msg=_short_error(err.get("message"), 120)))
     if rep["level"] == "error" and rep["log_file"]:
@@ -769,25 +786,77 @@ def _brew():
     return None
 
 
+SERVICE_LABELS = ("sh.brew.soyal-logger", "homebrew.mxcl.soyal-logger", "local.soyal-logger")
+
+
+def service_jobs():
+    """Loaded launchd jobs of the service: [(domain, label)], login (gui/<uid>) and boot (system)."""
+    jobs = []
+    for domain in ("gui/%d" % os.getuid(), "system"):
+        for label in SERVICE_LABELS:
+            if subprocess.call(["launchctl", "print", "%s/%s" % (domain, label)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+                jobs.append((domain, label))
+    return jobs
+
+
+def _as_admin(command):
+    """Run a shell command as root: directly under sudo, else with macOS's administrator password dialog."""
+    if os.geteuid() == 0:
+        return subprocess.call(["/bin/sh", "-c", command])
+    esc = command.replace("\\", "\\\\").replace('"', '\\"')
+    return subprocess.call(["/usr/bin/osascript", "-e",
+                            'do shell script "%s" with administrator privileges' % esc])
+
+
+def _brew_name():
+    """(brew, tap-qualified formula name) for a Homebrew install; exits otherwise."""
+    here = os.path.realpath(sys.argv[0])
+    brew = _brew()
+    if "/Cellar/soyal-logger/" not in here or not brew:
+        raise SystemExit("soyal-logger is not installed with Homebrew")
+    receipt = _read_json(os.path.join(here.split("/bin/")[0], "INSTALL_RECEIPT.json")) or {}
+    tap = (receipt.get("source") or {}).get("tap")
+    return brew, ("%s/soyal-logger" % tap if tap else "soyal-logger")
+
+
 def restart_service():
-    uid = os.getuid()
-    # a loaded launchd job (brew services or install.sh): restart it in place
-    for label in ("sh.brew.soyal-logger", "homebrew.mxcl.soyal-logger", "local.soyal-logger"):
-        if subprocess.call(["launchctl", "print", "gui/%d/%s" % (uid, label)],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
-            cmd = ["launchctl", "kickstart", "-k", "gui/%d/%s" % (uid, label)]
-            break
+    jobs = service_jobs()
+    if jobs:
+        domain, label = jobs[-1]                 # the boot service, if there is one
+        if domain == "system":
+            print("restarting the boot service (administrator password needed)")
+            return _as_admin("launchctl kickstart -k system/%s" % label)
+        cmd = ["launchctl", "kickstart", "-k", "%s/%s" % (domain, label)]
     else:
-        # not loaded (e.g. after `brew services stop`): start it with Homebrew
-        here = os.path.realpath(sys.argv[0])
-        brew = _brew()
-        if "/Cellar/soyal-logger/" not in here or not brew:
-            raise SystemExit("soyal-logger is not installed as a service (brew services start soyal-logger)")
-        receipt = _read_json(os.path.join(here.split("/bin/")[0], "INSTALL_RECEIPT.json")) or {}
-        tap = (receipt.get("source") or {}).get("tap")
-        cmd = [brew, "services", "start", "%s/soyal-logger" % tap if tap else "soyal-logger"]
+        # not loaded: a stopped boot service, else start the login service with Homebrew
+        for label in SERVICE_LABELS:
+            plist = "/Library/LaunchDaemons/%s.plist" % label
+            if os.path.exists(plist):
+                print("starting the boot service (administrator password needed)")
+                return _as_admin("launchctl bootstrap system %s" % plist)
+        brew, name = _brew_name()
+        cmd = [brew, "services", "start", name]
     print(" ".join(cmd))
     return subprocess.call(cmd)
+
+
+def set_start_mode(mode):
+    """Switch the Homebrew service between starting at login (LaunchAgent) and at boot (LaunchDaemon)."""
+    if os.geteuid() == 0:
+        raise SystemExit("run this as the user the service should run as, without sudo; it asks for sudo itself")
+    import pwd
+    user = pwd.getpwuid(os.getuid()).pw_name
+    brew, name = _brew_name()
+    if mode == "boot":
+        print("stopping the login service, then starting the boot service as %s (sudo asks for your password)" % user)
+        subprocess.call([brew, "services", "stop", name], stderr=subprocess.DEVNULL)
+        rc = subprocess.call(["sudo", brew, "services", "start", "--sudo-service-user", user, name])
+    else:
+        print("stopping the boot service (sudo asks for your password), then starting the login service")
+        subprocess.call(["sudo", brew, "services", "stop", name])
+        rc = subprocess.call([brew, "services", "start", name])
+    return rc
 
 
 # --------------------------------------------------------------------------- server
@@ -1067,6 +1136,10 @@ def main():
     ap.add_argument("--json", action="store_true", help="with --status: print JSON (used by the menu bar app)")
     ap.add_argument("--lang", default="en", choices=sorted(MESSAGES), help="with --status: language")
     ap.add_argument("--restart", action="store_true", help="restart the background service")
+    ap.add_argument("--start-at-boot", action="store_true",
+                    help="run the Homebrew service from boot, also when no one is logged in (asks for sudo)")
+    ap.add_argument("--start-at-login", action="store_true",
+                    help="run the Homebrew service only while this user is logged in (the default)")
     ap.add_argument("--version", action="version", version="soyal-logger " + VERSION)
     args = ap.parse_args()
 
@@ -1102,6 +1175,8 @@ def main():
         sys.exit(0 if rep["level"] == "ok" else 1)
     if args.restart:
         sys.exit(restart_service())
+    if args.start_at_boot or args.start_at_login:
+        sys.exit(set_start_mode("boot" if args.start_at_boot else "login"))
 
     service = not (args.show_config or args.decode or args.redecode)
     spath = status_path_for(args.config)
