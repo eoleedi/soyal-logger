@@ -276,6 +276,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func addCommonItems(_ menu: NSMenu) {
         menu.addItem(action(L("Check Now", "立即檢查"), #selector(checkNow), key: ""))
         menu.addItem(action(L("Send Test Notification", "傳送測試通知"), #selector(sendTest), key: ""))
+        if !useBanners {
+            menu.addItem(action(L("Turn On Notifications…", "開啟通知…"), #selector(openNotificationSettings), key: ""))
+        }
         menu.addItem(.separator())
         if let v = report?.version { menu.addItem(info("soyal-logger \(v)", small: true)) }
         menu.addItem(action(L("Quit Menu Bar App", "結束選單列程式"), #selector(quit), key: "q"))
@@ -323,6 +326,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     @objc func checkNow() { refresh() }
+
+    @objc func openNotificationSettings() {
+        let id = Bundle.main.bundleIdentifier ?? ""
+        let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)")!
+        NSWorkspace.shared.open(url)
+    }
 
     @objc func sendTest() {
         notify(L("Soyal Logger: test notification", "Soyal Logger：測試通知"),

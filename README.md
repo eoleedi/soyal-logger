@@ -142,7 +142,7 @@ It turns orange when this Mac's IP address is no longer the one the controller s
 
 A problem is reported after two checks in a row (checks run every 15 s), then again every hour while it lasts, and once more when it is fixed. The texts are in Traditional Chinese when the Mac's language is Chinese, otherwise English.
 
-Use **Send Test Notification** in the menu to check that alerts reach you. macOS only lets apps signed with an Apple Developer ID post their own notifications, so the alerts come from **Script Editor**: if none appears, turn on notifications for Script Editor in System Settings → Notifications, preferably with the **Alerts** style so they stay on screen until dismissed. The menu bar app's own messages go to `~/Library/Logs/soyal-logger-menubar.log`.
+Use **Send Test Notification** in the menu to check that alerts reach you. Allow notifications when macOS asks; if they were turned off, the menu has **Turn On Notifications…**, which opens Soyal Logger in System Settings → Notifications. Choose the **Persistent** (Alerts) style so an alert stays on screen until dismissed. While notifications are off, alerts are still posted through Script Editor. The menu bar app's own messages go to `~/Library/Logs/soyal-logger-menubar.log`.
 
 ### From the command line
 
