@@ -39,7 +39,7 @@ import re
 import signal
 import sys
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 DEFAULT_CONFIG_PATH = "~/.config/soyal-logger/config.json"
 
@@ -47,13 +47,34 @@ DEFAULT_CONFIG = {
     "listen_host": "0.0.0.0",
     "port": 8031,
     "output_dir": "~/SoyalData",
-    "formats": ["csv"],            # any of: "csv", "jsonl"
+    "formats": ["csv"],            # any of: "csv", "jsonl", "attendance"
     "ack_hex": "",                 # HEX mode only: bytes sent back after each valid frame
     "http_response": True,         # answer HTTP requests with 200 OK
     "event_names": {},             # optional labels by function code, e.g. {"0x0B": "刷卡進出"}
     "text_encodings": ["utf-8", "cp950"],   # tried in order for text-mode lines (cp950 = Big5)
     "idle_timeout_sec": 0,         # close a connection after N idle seconds (0 = never)
+    # Attendance file (formats contains "attendance"): one line per punch, e.g.
+    #   刷卡日期 刷卡時間 員工編號
+    #   20260223 0744 10027
+    "attendance": {
+        "file": "attendance/{date}.txt",      # under output_dir; {date}=YYYYMMDD, {month}=YYYYMM of the punch
+        "columns": ["date", "time", "employee"],   # any of: date, time, employee, card, user
+        "header": True,
+        "header_names": {"date": "刷卡日期", "time": "刷卡時間", "employee": "員工編號",
+                         "card": "刷卡卡號", "user": "使用者編號"},
+        "separator": " ",
+        # Templates (Python str.format). Fields: {user} controller user number,
+        # {n} = user + employee_id_offset, {alias}, {card} (site:card or "").
+        "employee_id": "{user}",
+        "employee_id_offset": 0,
+        "card_id": "{user}",
+        "event_codes": [],                    # e.g. ["M11", "M28", "M39"]; [] = every event with a user number
+        "encoding": "utf-8",                  # e.g. "cp950" (Big5) for older Windows software
+        "line_ending": "lf",                  # "lf" or "crlf"
+    },
 }
+
+ATTENDANCE_COLUMNS = ("date", "time", "employee", "card", "user")
 
 CSV_FIELDS = [
     "received_at", "peer", "mode", "event_time", "node", "sub_code", "function_code",
@@ -251,14 +272,75 @@ def parse_stream(buf, encodings, final=False):
 
 # --------------------------------------------------------------------------- storage
 
+class Attendance:
+    """Writes one line per punch, e.g. `20260223 0744 10027`, in a configurable layout."""
+
+    def __init__(self, root, opts):
+        self.root = root
+        self.o = opts
+        bad = [c for c in opts["columns"] if c not in ATTENDANCE_COLUMNS]
+        if bad:
+            raise SystemExit("attendance.columns: unknown %s (use %s)" % (bad, ", ".join(ATTENDANCE_COLUMNS)))
+        self.eol = "\r\n" if str(opts.get("line_ending", "lf")).lower() == "crlf" else "\n"
+        self.codes = set(opts.get("event_codes") or [])
+        self.reset_mode = False          # --redecode: replace each file the first time it is written
+        self._reset_done = set()
+
+    def _id(self, template, rec):
+        user = rec.get("user_address")
+        try:
+            return template.format(user=user, n=user + int(self.o.get("employee_id_offset", 0)),
+                                   alias=rec.get("alias", ""), card=rec.get("card", ""))
+        except (KeyError, IndexError, ValueError, TypeError) as e:
+            log.warning("attendance template %r failed (%s); writing user number", template, e)
+            return str(user)
+
+    def line(self, rec):
+        """(path, text) for a punch, or None if this event is not a punch."""
+        if rec.get("user_address") in ("", None) or not rec.get("event_time"):
+            return None
+        if self.codes and rec.get("event_code") not in self.codes:
+            return None
+        t = dt.datetime.fromisoformat(rec["event_time"])
+        values = {"date": t.strftime("%Y%m%d"), "time": t.strftime("%H%M"),
+                  "employee": self._id(self.o["employee_id"], rec),
+                  "card": self._id(self.o.get("card_id", "{user}"), rec),
+                  "user": str(rec["user_address"])}
+        text = self.o.get("separator", " ").join(values[c] for c in self.o["columns"])
+        rel = self.o["file"].format(date=values["date"], month=t.strftime("%Y%m"))
+        return os.path.join(self.root, rel), text
+
+    def write(self, rec):
+        got = self.line(rec)
+        if not got:
+            return
+        path, text = got
+        if self.reset_mode and path not in self._reset_done:
+            self._reset_done.add(path)
+            if os.path.exists(path):
+                os.replace(path, path + ".bak")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        new = not os.path.exists(path)
+        out = ""
+        if new and self.o.get("header", True):
+            names = self.o.get("header_names", {})
+            out += self.o.get("separator", " ").join(names.get(c, c) for c in self.o["columns"]) + self.eol
+        out += text + self.eol
+        with open(path, "a", encoding=self.o.get("encoding", "utf-8"), errors="replace", newline="") as f:
+            f.write(out)
+            f.flush()
+            os.fsync(f.fileno())
+
+
 class Store:
-    def __init__(self, output_dir, formats):
+    def __init__(self, output_dir, formats, attendance=None):
         self.root = os.path.abspath(os.path.expanduser(output_dir))
         self.formats = set(formats)
         self.raw_dir = os.path.join(self.root, "raw")
         self.rec_dir = os.path.join(self.root, "records")
         os.makedirs(self.raw_dir, exist_ok=True)
         os.makedirs(self.rec_dir, exist_ok=True)
+        self.attendance = Attendance(self.root, attendance) if "attendance" in self.formats else None
         self._seen_day = None
         self._seen = set()
 
@@ -314,6 +396,8 @@ class Store:
         if "jsonl" in self.formats:
             self._append(os.path.join(self.rec_dir, day + ".jsonl"),
                          json.dumps(row, ensure_ascii=False) + "\n")
+        if self.attendance:
+            self.attendance.write(rec)
         return True
 
 
@@ -322,7 +406,7 @@ class Store:
 class Collector:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.store = Store(cfg["output_dir"], cfg["formats"])
+        self.store = Store(cfg["output_dir"], cfg["formats"], cfg.get("attendance"))
         self.ack = bytes.fromhex(cfg["ack_hex"].replace(" ", "")) if cfg.get("ack_hex") else b""
         self.encodings = cfg.get("text_encodings") or DEFAULT_CONFIG["text_encodings"]
         self.event_names = {}
@@ -445,13 +529,21 @@ def load_config(path, quiet=False):
                 cfg.update(json.load(f))
         elif not quiet:
             log.warning("config %s not found, using defaults (output_dir %s)", path, cfg["output_dir"])
+    att = dict(DEFAULT_CONFIG["attendance"])
+    att["header_names"] = dict(att["header_names"])
+    user_att = cfg.get("attendance") or {}
+    att["header_names"].update(user_att.get("header_names") or {})
+    att.update({k: v for k, v in user_att.items() if k != "header_names"})
+    cfg["attendance"] = att
     return cfg
 
 
 def redecode(cfg):
-    """Rebuild records/ from raw/ logs (e.g. after improving the decoder). Old files are kept as .bak."""
+    """Rebuild records/ (and attendance files) from raw/ logs. Old files are kept as .bak."""
     col = Collector(cfg)
     store = col.store
+    if store.attendance:
+        store.attendance.reset_mode = True
     for name in sorted(os.listdir(store.raw_dir)):
         if not name.endswith(".log"):
             continue
@@ -510,6 +602,18 @@ def self_test():
         for k, v in want.items():
             if events[0].get(k) != v:
                 raise SystemExit("self-test failed: %s = %r, expected %r" % (k, events[0].get(k), v))
+
+    # attendance line layout and employee-number template
+    opts = dict(DEFAULT_CONFIG["attendance"], employee_id="E{n}", employee_id_offset=10000)
+    events, _ = parse_stream(bytearray(cases[1][0]), enc, final=True)
+    path, text = Attendance("/x", opts).line(events[0])
+    if (path, text) != ("/x/attendance/20250106.txt", "20250106 0859 E10012"):
+        raise SystemExit("self-test failed: attendance %r %r" % (path, text))
+    opts = dict(opts, columns=["date", "time", "card", "employee"], employee_id="{user:05d}")
+    if Attendance("/x", opts).line(events[0])[1] != "20250106 0859 12 00012":
+        raise SystemExit("self-test failed: attendance columns")
+    if Attendance("/x", opts).line({"event_time": "2025-01-06T08:00:00", "user_address": ""}) is not None:
+        raise SystemExit("self-test failed: attendance must skip events without a user")
     print("Self-tests passed")
 
 

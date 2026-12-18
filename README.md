@@ -68,6 +68,37 @@ Writing to Desktop, Documents, Downloads or iCloud Drive from a background servi
 
 `raw/YYYY-MM-DD.log` keeps every byte received, with a timestamp and the sender. After you update the decoder, rebuild `records/` with `soyal-logger --redecode`.
 
+### Attendance file (刷卡資料)
+
+Add `"attendance"` to `formats` to also write a plain-text punch file for attendance or payroll software. It has one line per punch, and the file is named by the punch date:
+
+```
+刷卡日期 刷卡時間 員工編號
+20250106 0859 E10012
+20250106 0903 E10007
+```
+
+Configure it under `"attendance"` in `~/.config/soyal-logger/config.json`. Only the keys you set override the defaults:
+
+```jsonc
+{
+  "formats": ["csv", "attendance"],
+  "attendance": {
+    "employee_id": "E{n}",            // template; {user} = controller user number, {n} = user + offset, {alias}, {card}
+    "employee_id_offset": 10000,      // so user 12 -> E10012
+    "columns": ["date", "time", "employee"],   // any of: date, time, employee, card, user
+    "file": "attendance/{date}.txt",  // {date} = YYYYMMDD, {month} = YYYYMM
+    "header": true,                   // header names can be changed with "header_names"
+    "separator": " ",
+    "event_codes": [],                // e.g. ["M11", "M28", "M39"]; [] = every event with a user number
+    "encoding": "utf-8",              // "cp950" for Big5
+    "line_ending": "lf"               // or "crlf"
+  }
+}
+```
+
+The `card` column uses the `card_id` template, which defaults to `{user}`, the controller's user number. Events without a user number, such as power-on and alarms, are never written. Keep `csv` in `formats` as well: duplicates are detected against the day's CSV after a restart. `soyal-logger --redecode` rebuilds the attendance files too, keeping the old ones as `.bak`.
+
 ## Configuration
 
 `soyal-logger --init` writes `~/.config/soyal-logger/config.json`. You can edit it directly; the example below shows the defaults:

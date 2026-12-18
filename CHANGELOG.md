@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 — 2026-12-18
+
+- New `attendance` output format: one line per punch in a fixed layout, e.g.
+  `刷卡日期 刷卡時間 員工編號` / `20260223 0744 10027`, for importing into attendance or payroll software.
+- The employee number is built from a template in the config (`employee_id`, `employee_id_offset`), so a site's numbering scheme stays out of the code.
+- Configurable file name (per day or per month), columns, header, separator, encoding (e.g. Big5) and line endings, plus an event-code filter.
+- `--redecode` also rebuilds the attendance files.
+
 ## 0.1.0 — 2026-12-15
 
 First release.
