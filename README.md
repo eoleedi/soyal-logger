@@ -121,6 +121,37 @@ The config is checked when soyal-logger starts. An unknown format, such as `"txt
 
 `--output-dir` and `--port`, or the environment variables `SOYAL_LOGGER_OUTPUT_DIR` and `SOYAL_LOGGER_CONFIG`, override the config file for a single run.
 
+## Status and alerts
+
+### Menu bar app
+
+```bash
+soyal-logger --install-menubar      # start it now and at every login
+soyal-logger --uninstall-menubar
+```
+
+A fingerprint icon in the menu bar means punches are being recorded. Its menu shows the last punch, today's count and when the controller last connected, and has items to open today's punch file, the data folder and the service log, and to restart the service.
+
+The icon turns red, and a macOS notification appears, when:
+
+- the service is not running, crashed or stopped responding
+- it failed to start (bad config, port already in use); the menu shows the reason
+- a punch could not be saved (e.g. the folder is not writable)
+
+It turns orange when this Mac's IP address is no longer the one the controller sends to, for example after joining another network. The menu says which address the controller uses and which one the Mac has now.
+
+A problem is reported after two checks in a row (checks run every 15 s), then again every hour while it lasts, and once more when it is fixed. The texts are in Traditional Chinese when the Mac's language is Chinese, otherwise English. Allow notifications for Soyal Logger when macOS asks.
+
+### From the command line
+
+```bash
+soyal-logger --status               # exit status 0 = recording, 1 = a problem
+soyal-logger --status --lang zh
+soyal-logger --restart              # restart the service
+```
+
+The service writes `status.json` next to its config file (heartbeat every 30 s, last punch, last error); `--status` and the menu bar app read it.
+
 ## Other commands
 
 ```bash

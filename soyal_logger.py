@@ -25,6 +25,9 @@ Output layout inside output_dir:
 
 Configure the output folder with:  soyal-logger --init --output-dir ~/SoyalData
 
+The running service keeps status.json next to its config (heartbeat, last punch,
+last error). `soyal-logger --status` and the menu bar app read it.
+
 Python 3.9+ standard library only.
 """
 
@@ -35,11 +38,15 @@ import datetime as dt
 import json
 import logging
 import os
+import plistlib
 import re
+import shutil
 import signal
+import socket
+import subprocess
 import sys
 
-VERSION = "0.2.2"
+VERSION = "0.3.0"
 
 DEFAULT_CONFIG_PATH = "~/.config/soyal-logger/config.json"
 
@@ -445,12 +452,385 @@ class Store:
         if self.attendance:
             self.attendance.write(rec)
 
+# --------------------------------------------------------------------------- status
+
+HEARTBEAT_SEC = 30
+STALE_SEC = 120
+MENUBAR_LABEL = "io.github.eoleedi.soyal-logger.menubar"
+
+
+def _now():
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+def status_path_for(config_path):
+    return os.path.join(os.path.dirname(os.path.abspath(os.path.expanduser(config_path))), "status.json")
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def write_failure(path, message):
+    """Record a failed start (bad config, port in use...) so the menu bar can say why."""
+    d = _read_json(path) or {}
+    d.update(version=VERSION, pid=os.getpid(), state="failed", failed_at=_now(), heartbeat=_now(),
+             last_error={"time": _now(), "message": str(message)[:400]})
+    try:
+        _write_json(path, d)
+    except OSError:
+        pass
+
+
+class Status:
+    """status.json next to the config, read by `soyal-logger --status` and the menu bar app."""
+
+    def __init__(self, path, cfg):
+        self.path = path
+        prev = _read_json(path) or {}
+        self.d = {"version": VERSION, "pid": os.getpid(), "state": "starting", "started_at": _now(),
+                  "heartbeat": _now(), "port": cfg.get("port"),
+                  "output_dir": os.path.abspath(os.path.expanduser(cfg.get("output_dir", ""))),
+                  # keep what the controller last did across restarts
+                  "last_connection": prev.get("last_connection"), "last_event": prev.get("last_event"),
+                  "last_saved_at": None, "last_error": None,
+                  "today": {"date": dt.date.today().isoformat(), "punches": 0}}
+        self._store = None
+        self._warned = False
+
+    def save(self):
+        self.d["heartbeat"] = _now()
+        try:
+            _write_json(self.path, self.d)
+        except OSError as e:
+            if not self._warned:
+                self._warned = True
+                log.warning("could not write %s: %s", self.path, e)
+
+    def _roll_day(self):
+        today = dt.date.today().isoformat()
+        if self.d["today"]["date"] != today:
+            self.d["today"] = {"date": today, "punches": self._count(today)}
+
+    def recount(self, store):
+        self._store = store
+        today = dt.date.today().isoformat()
+        self.d["today"] = {"date": today, "punches": self._count(today)}
+
+    def _count(self, day):
+        """Punches (events with a user number) already saved today, from records/."""
+        st = self._store
+        if not st:
+            return 0
+        n = 0
+        try:
+            p = os.path.join(st.rec_dir, day + ".csv")
+            if "csv" in st.formats and os.path.exists(p):
+                with open(p, encoding="utf-8-sig", newline="") as f:
+                    n = sum(1 for row in csv.DictReader(f) if row.get("user_address"))
+            elif "jsonl" in st.formats and os.path.exists(os.path.join(st.rec_dir, day + ".jsonl")):
+                with open(os.path.join(st.rec_dir, day + ".jsonl"), encoding="utf-8") as f:
+                    for line in f:
+                        try:
+                            n += 1 if json.loads(line).get("user_address") not in ("", None) else 0
+                        except ValueError:
+                            pass
+        except (OSError, csv.Error):
+            pass
+        return n
+
+    def running(self):
+        self.d["state"] = "running"
+        self.save()
+
+    def stopped(self):
+        self.d.update(state="stopped", stopped_at=_now())
+        self.save()
+
+    def beat(self):
+        self._roll_day()
+        self.save()
+
+    def connection(self, peer, local_ip):
+        self.d["last_connection"] = {"time": _now(), "peer": peer, "local_ip": local_ip}
+        self.save()
+
+    def event(self, ev, employee):
+        self._roll_day()
+        self.d["last_saved_at"] = _now()
+        if ev.get("user_address") not in ("", None):
+            self.d["today"]["punches"] += 1
+            self.d["last_event"] = {"time": ev.get("event_time"), "received_at": _now(), "user": ev.get("user_address"),
+                                    "employee": employee, "code": ev.get("event_code", ""),
+                                    "name": ev.get("event_name", "")}
+        self.save()
+
+    def error(self, message):
+        self.d["last_error"] = {"time": _now(), "message": str(message)[:400]}
+        self.save()
+
+
+class _NoStatus:
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+class _StatusLogHandler(logging.Handler):
+    """Every ERROR in the service log also goes to status.json."""
+
+    def __init__(self, status):
+        super().__init__(logging.ERROR)
+        self.status = status
+
+    def emit(self, record):
+        try:
+            self.status.error(record.getMessage())
+        except Exception:
+            pass
+
+
+MESSAGES = {
+    "en": {
+        "ok": "Recording punches", "never": "Service has not started yet",
+        "failed": "Service failed to start", "stopped": "Service is not running",
+        "hung": "Service is not responding", "save": "Can't save punches",
+        "ip": "This Mac's IP address changed", "unreach": "Can't reach the controller",
+        "last_punch": "Last punch: {t}  {who}", "no_punch": "No punches recorded yet",
+        "today": "Punches today: {n}", "ctrl": "Controller last connected: {t} ({ip})",
+        "since": "Listening on port {port} since {t}", "stopped_at": "Stopped at {t}",
+        "ip_detail": "The controller sends to {old}, but this Mac is now {new}. "
+                     "Give this Mac {old} again, or set the controller's Message Server IP to {new}.",
+        "unreach_detail": "This Mac has no route to the controller at {ip}. Check its network connection.",
+        "recovered": "Error at {t}, since recovered: {msg}",
+    },
+    "zh": {
+        "ok": "正在記錄打卡", "never": "服務尚未啟動過",
+        "failed": "服務無法啟動", "stopped": "服務未執行",
+        "hung": "服務沒有回應", "save": "無法儲存打卡資料",
+        "ip": "這台 Mac 的 IP 位址已變更", "unreach": "連不到打卡機",
+        "last_punch": "最後打卡：{t}  {who}", "no_punch": "尚無打卡記錄",
+        "today": "今日打卡：{n} 筆", "ctrl": "打卡機最後連線：{t}（{ip}）",
+        "since": "自 {t} 起在 {port} 埠接收", "stopped_at": "停止於 {t}",
+        "ip_detail": "打卡機傳送到 {old}，但這台 Mac 現在是 {new}。"
+                     "請讓這台 Mac 恢復使用 {old}，或把打卡機的 Message Server IP 改成 {new}。",
+        "unreach_detail": "這台 Mac 連不到打卡機 {ip}，請檢查網路連線。",
+        "recovered": "{t} 曾發生錯誤，已恢復：{msg}",
+    },
+}
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (TypeError, ValueError, OSError):
+        return False
+    return True
+
+
+def _parse_time(s):
+    try:
+        return dt.datetime.fromisoformat(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def _short_time(s):
+    t = _parse_time(s)
+    if not t:
+        return "?"
+    return t.strftime("%H:%M") if t.date() == dt.date.today() else t.strftime("%m/%d %H:%M")
+
+
+def local_ip_towards(host, port=8031):
+    """The address this Mac would use to reach host (UDP connect sends no packets); None if no route."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((host, port))
+        return s.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def find_log_file():
+    cands = []
+    if os.environ.get("HOMEBREW_PREFIX"):
+        cands.append(os.path.join(os.environ["HOMEBREW_PREFIX"], "var/log/soyal-logger.log"))
+    cands += ["/opt/homebrew/var/log/soyal-logger.log", "/usr/local/var/log/soyal-logger.log",
+              os.path.expanduser("~/Library/Logs/soyal-logger.log"), "/Library/Logs/soyal-logger.log"]
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def _tail(path, n=3):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 8192))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+    return [l for l in lines if l.strip()][-n:]
+
+
+def _short_error(msg, limit=160):
+    msg = str(msg or "")
+    cut = msg.find(': {"')                 # drop the event JSON from "could not save event (...): {...}"
+    if cut > 0:
+        msg = msg[:cut]
+    return msg if len(msg) <= limit else msg[:limit - 1] + "…"
+
+
+def status_report(config_path, cfg, lang="en"):
+    """Plain verdict for humans and the menu bar app: level ok / warning / error, a title, detail lines."""
+    T = MESSAGES.get(lang, MESSAGES["en"])
+    st = _read_json(status_path_for(config_path))
+    root = os.path.abspath(os.path.expanduser(cfg.get("output_dir", "")))
+    today = dt.date.today()
+    if "attendance" in cfg.get("formats", []):
+        att = cfg.get("attendance") or DEFAULT_CONFIG["attendance"]
+        today_file = os.path.join(root, att.get("file", "attendance/{date}.txt").format(
+            date=today.strftime("%Y%m%d"), month=today.strftime("%Y%m")))
+    else:
+        today_file = os.path.join(root, "records", today.isoformat() + ".csv")
+    rep = {"version": VERSION, "level": "ok", "title": T["ok"], "lines": [], "log": [],
+           "output_dir": root, "today_file": today_file if os.path.exists(today_file) else None,
+           "log_file": find_log_file(), "status_file": status_path_for(config_path)}
+
+    def bad(level, title, *lines):
+        if rep["level"] != "error":             # the first error wins
+            rep["level"], rep["title"] = level, title
+        rep["lines"].extend(l for l in lines if l)
+
+    if not st:
+        bad("error", T["never"])
+        rep["log"] = _tail(rep["log_file"]) if rep["log_file"] else []
+        return rep
+
+    err = st.get("last_error") or {}
+    hb = _parse_time(st.get("heartbeat"))
+    alive = _pid_alive(st.get("pid"))
+    if st.get("state") == "failed":
+        bad("error", T["failed"], _short_error(err.get("message"), 400))
+    elif st.get("state") == "stopped" or not alive:
+        bad("error", T["stopped"], T["stopped_at"].format(t=_short_time(st.get("stopped_at") or st.get("heartbeat"))))
+    elif not hb or (dt.datetime.now() - hb).total_seconds() > STALE_SEC:
+        bad("error", T["hung"])
+    elif err and (not st.get("last_saved_at") or err.get("time", "") > st["last_saved_at"]):
+        bad("error", T["save"], _short_error(err.get("message")))
+
+    lc = st.get("last_connection") or {}
+    if rep["level"] == "ok" and lc.get("peer") and lc.get("local_ip"):
+        host = lc["peer"].rsplit(":", 1)[0]
+        now_ip = local_ip_towards(host, st.get("port") or 8031)
+        if now_ip is None:
+            bad("warning", T["unreach"], T["unreach_detail"].format(ip=host))
+        elif now_ip != lc["local_ip"]:
+            bad("warning", T["ip"], T["ip_detail"].format(old=lc["local_ip"], new=now_ip))
+
+    ev = st.get("last_event")
+    rep["lines"].append(T["last_punch"].format(t=_short_time(ev.get("time")), who=ev.get("employee") or ev.get("user"))
+                        if ev else T["no_punch"])
+    td = st.get("today") or {}
+    rep["lines"].append(T["today"].format(n=td.get("punches", 0) if td.get("date") == today.isoformat() else 0))
+    if lc:
+        rep["lines"].append(T["ctrl"].format(t=_short_time(lc.get("time")), ip=lc.get("peer", "").rsplit(":", 1)[0]))
+    if rep["level"] != "error" or st.get("state") == "running":
+        rep["lines"].append(T["since"].format(port=st.get("port"), t=_short_time(st.get("started_at"))))
+    if rep["level"] == "ok" and err:
+        rep["lines"].append(T["recovered"].format(t=_short_time(err.get("time")), msg=_short_error(err.get("message"), 120)))
+    if rep["level"] == "error" and rep["log_file"]:
+        rep["log"] = _tail(rep["log_file"])
+    return rep
+
+
+def _brew():
+    for b in (shutil.which("brew"), "/opt/homebrew/bin/brew", "/usr/local/bin/brew"):
+        if b and os.path.exists(b):
+            return b
+    return None
+
+
+def _install_paths():
+    """(soyal-logger command, menu bar app) for a Homebrew install or a source checkout."""
+    here = os.path.realpath(os.path.abspath(sys.argv[0] if sys.argv[0].endswith("soyal-logger") else __file__))
+    m = re.match(r"(.*)/Cellar/soyal-logger/[^/]+/", here)
+    if m:
+        opt = os.path.join(m.group(1), "opt", "soyal-logger")
+        return os.path.join(opt, "bin", "soyal-logger"), os.path.join(opt, "SoyalLogger.app")
+    d = os.path.dirname(here)
+    return here, os.path.join(d, "SoyalLogger.app")
+
+
+def restart_service():
+    uid = os.getuid()
+    here = os.path.realpath(sys.argv[0])
+    brew = _brew()
+    if "/Cellar/soyal-logger/" in here and brew:
+        cmd = [brew, "services", "restart", "soyal-logger"]
+    elif os.path.exists(os.path.expanduser("~/Library/LaunchAgents/local.soyal-logger.plist")):
+        cmd = ["launchctl", "kickstart", "-k", "gui/%d/local.soyal-logger" % uid]
+    else:
+        raise SystemExit("soyal-logger is not installed as a service (brew services start soyal-logger)")
+    print(" ".join(cmd))
+    return subprocess.call(cmd)
+
+
+def install_menubar(config_path, uninstall=False):
+    uid = os.getuid()
+    plist = os.path.expanduser("~/Library/LaunchAgents/%s.plist" % MENUBAR_LABEL)
+    subprocess.call(["launchctl", "bootout", "gui/%d/%s" % (uid, MENUBAR_LABEL)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if uninstall:
+        if os.path.exists(plist):
+            os.remove(plist)
+        print("menu bar app removed")
+        return 0
+    tool, app = _install_paths()
+    exe = os.path.join(app, "Contents", "MacOS", "SoyalLoggerMenu")
+    if not os.path.exists(exe):
+        raise SystemExit("menu bar app not found at %s" % app)
+    os.makedirs(os.path.dirname(plist), exist_ok=True)
+    with open(plist, "wb") as f:
+        plistlib.dump({"Label": MENUBAR_LABEL,
+                       "ProgramArguments": [exe, "--soyal-logger", tool,
+                                            "--config", os.path.abspath(os.path.expanduser(config_path))],
+                       "RunAtLoad": True, "KeepAlive": {"SuccessfulExit": False},
+                       "LimitLoadToSessionType": "Aqua", "ProcessType": "Interactive"}, f)
+    rc = subprocess.call(["launchctl", "bootstrap", "gui/%d" % uid, plist])
+    if rc != 0:
+        print("wrote %s; it starts at the next login (could not start it now)" % plist)
+    else:
+        print("menu bar app installed and started (%s); it starts at every login" % plist)
+    return 0
+
+
 
 # --------------------------------------------------------------------------- server
 
 class Collector:
-    def __init__(self, cfg):
+    def __init__(self, cfg, status=None):
         self.cfg = cfg
+        self.status = status or _NoStatus()
         self.store = Store(cfg["output_dir"], cfg["formats"], cfg.get("attendance"))
         self.ack = bytes.fromhex(cfg["ack_hex"].replace(" ", "")) if cfg.get("ack_hex") else b""
         self.encodings = cfg.get("text_encodings") or DEFAULT_CONFIG["text_encodings"]
@@ -471,12 +851,19 @@ class Collector:
                 ev["event_name"] = self.event_names[ev["function_code"]]
             saved = self.store.record(now, ev)
             if saved:
+                self.status.event(ev, self._employee(ev))
                 log.info("event %s node=%s fc=%s %s user=%s card=%s alias=%s %s",
                          ev.get("event_time", "?"), ev.get("node", ""), ev.get("function_code", ""),
                          ev.get("event_code", ""), ev.get("user_address", ""), ev.get("card", ev.get("card_uid", "")),
                          ev.get("alias", ""), ev.get("event_name", ""))
             elif saved is False:
                 log.info("duplicate event ignored from %s", peer)
+
+    def _employee(self, ev):
+        att = self.store.attendance
+        if att and ev.get("user_address") not in ("", None):
+            return att._id(att.o["employee_id"], ev)
+        return str(ev.get("user_address", ""))
 
     async def handle_http(self, reader, writer, peer, buf):
         while b"\r\n\r\n" not in buf:
@@ -511,6 +898,8 @@ class Collector:
         addr = writer.get_extra_info("peername")
         peer = "%s:%s" % (addr[0], addr[1]) if addr else "?"
         log.info("connection from %s", peer)
+        local = writer.get_extra_info("sockname")
+        self.status.connection(peer, local[0] if local else "")
         self.store.raw(dt.datetime.now(), peer, "CONNECT", "")
         buf = bytearray()
         timeout = self.cfg.get("idle_timeout_sec") or None
@@ -559,8 +948,17 @@ class Collector:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, stop.set)
+        self.status.running()
+
+        async def heartbeat():
+            while True:
+                await asyncio.sleep(HEARTBEAT_SEC)
+                self.status.beat()
+        beat = asyncio.ensure_future(heartbeat())
         async with server:
             await stop.wait()
+        beat.cancel()
+        self.status.stopped()
         log.info("stopped")
 
 
@@ -699,6 +1097,14 @@ def main():
     ap.add_argument("--text", action="store_true", help="treat --decode DATA as a text-mode line")
     ap.add_argument("--redecode", action="store_true", help="rebuild records/ from raw/ logs and exit")
     ap.add_argument("--self-test", action="store_true", help="run built-in decoder tests and exit")
+    ap.add_argument("--status", action="store_true",
+                    help="say whether the service is running and recording, then exit (1 if not)")
+    ap.add_argument("--json", action="store_true", help="with --status: print JSON (used by the menu bar app)")
+    ap.add_argument("--lang", default="en", choices=sorted(MESSAGES), help="with --status: language")
+    ap.add_argument("--restart", action="store_true", help="restart the background service")
+    ap.add_argument("--install-menubar", action="store_true",
+                    help="start the menu bar status app now and at every login")
+    ap.add_argument("--uninstall-menubar", action="store_true", help="remove the menu bar status app")
     ap.add_argument("--version", action="version", version="soyal-logger " + VERSION)
     args = ap.parse_args()
 
@@ -717,13 +1123,42 @@ def main():
         write_config(args.config, DEFAULT_CONFIG, updates)
         return
 
-    cfg = load_config(args.config, quiet=bool(args.decode))
-    if args.output_dir:
-        cfg["output_dir"] = args.output_dir
-    if args.port:
-        cfg["port"] = args.port
+    if args.status:
+        try:
+            cfg = load_config(args.config, quiet=True)
+        except ValueError:
+            cfg = dict(DEFAULT_CONFIG)
+        rep = status_report(args.config, cfg, args.lang)
+        if args.json:
+            print(json.dumps(rep, ensure_ascii=False))
+            return
+        print(rep["title"])
+        for line in rep["lines"]:
+            print("  " + line)
+        for line in rep["log"]:
+            print("  log: " + line)
+        sys.exit(0 if rep["level"] == "ok" else 1)
+    if args.restart:
+        sys.exit(restart_service())
+    if args.install_menubar or args.uninstall_menubar:
+        sys.exit(install_menubar(args.config, uninstall=args.uninstall_menubar))
 
-    validate_config(cfg, os.path.expanduser(args.config))
+    service = not (args.show_config or args.decode or args.redecode)
+    spath = status_path_for(args.config)
+    try:
+        try:
+            cfg = load_config(args.config, quiet=bool(args.decode))
+        except ValueError as e:
+            raise SystemExit("%s: not valid JSON (%s)" % (os.path.expanduser(args.config), e))
+        if args.output_dir:
+            cfg["output_dir"] = args.output_dir
+        if args.port:
+            cfg["port"] = args.port
+        validate_config(cfg, os.path.expanduser(args.config))
+    except SystemExit as e:
+        if service and e.code not in (None, 0):
+            write_failure(spath, e.code)
+        raise
     if args.show_config:
         print(json.dumps(cfg, indent=2, ensure_ascii=False))
         return
@@ -739,7 +1174,20 @@ def main():
     if args.redecode:
         redecode(cfg)
         return
-    asyncio.run(Collector(cfg).run())
+
+    status = Status(spath, cfg)
+    logging.getLogger().addHandler(_StatusLogHandler(status))
+    try:
+        col = Collector(cfg, status)
+        status.recount(col.store)
+        asyncio.run(col.run())
+    except (OSError, SystemExit) as e:
+        if isinstance(e, SystemExit) and e.code in (None, 0):
+            raise
+        msg = e.code if isinstance(e, SystemExit) else str(e)
+        log.error("cannot start: %s", msg)
+        write_failure(spath, msg)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
