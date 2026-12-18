@@ -39,7 +39,7 @@ import re
 import signal
 import sys
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 
 DEFAULT_CONFIG_PATH = "~/.config/soyal-logger/config.json"
 
@@ -75,6 +75,29 @@ DEFAULT_CONFIG = {
 }
 
 ATTENDANCE_COLUMNS = ("date", "time", "employee", "card", "user")
+FORMATS = ("csv", "jsonl", "attendance")
+FORMAT_HINTS = {"txt": "attendance", "text": "attendance", "csv_file": "csv", "json": "jsonl"}
+
+
+def validate_config(cfg, path):
+    """Stop with a clear message instead of silently writing nothing."""
+    formats = cfg.get("formats")
+    if isinstance(formats, str) or not isinstance(formats, list) or not formats:
+        raise SystemExit('%s: "formats" must be a list, e.g. ["csv", "attendance"] (got %r)' % (path, formats))
+    for f in formats:
+        if f not in FORMATS:
+            hint = FORMAT_HINTS.get(str(f).lower())
+            raise SystemExit('%s: unknown format %r in "formats". Use any of: %s.%s' % (
+                path, f, ", ".join(FORMATS),
+                ' For the TXT punch file (刷卡日期 刷卡時間 員工編號) use "%s".' % hint if hint == "attendance"
+                else (' Did you mean "%s"?' % hint if hint else "")))
+    att = cfg.get("attendance") or {}
+    bad = [c for c in att.get("columns", []) if c not in ATTENDANCE_COLUMNS]
+    if bad:
+        raise SystemExit("%s: unknown attendance column(s) %s. Use any of: %s." % (
+            path, ", ".join(map(repr, bad)), ", ".join(ATTENDANCE_COLUMNS)))
+    if not isinstance(cfg.get("port"), int) or not 0 < cfg["port"] < 65536:
+        raise SystemExit("%s: \"port\" must be a number 1-65535 (got %r)" % (path, cfg.get("port")))
 
 CSV_FIELDS = [
     "received_at", "peer", "mode", "event_time", "node", "sub_code", "function_code",
@@ -700,6 +723,7 @@ def main():
     if args.port:
         cfg["port"] = args.port
 
+    validate_config(cfg, os.path.expanduser(args.config))
     if args.show_config:
         print(json.dumps(cfg, indent=2, ensure_ascii=False))
         return

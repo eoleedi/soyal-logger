@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.2 — 2026-12-18
+
+### Bug Fixes
+
+- An unknown name in `formats` (e.g. `"txt"`) used to be ignored silently, so nothing but the raw log was written. The config is now checked at startup: unknown formats, a `formats` value that is not a list, unknown attendance columns and an invalid port stop the service with a message that lists the valid values (and points `"txt"` to `"attendance"`). Under `brew services` the message appears in the service log.
+
 ## 0.2.1 — 2026-12-18
 
 ### Bug Fixes

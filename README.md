@@ -117,6 +117,8 @@ The `card` column uses the `card_id` template, which defaults to `{user}`, the c
 }
 ```
 
+The config is checked when soyal-logger starts. An unknown format, such as `"txt"` instead of `"attendance"`, or an unknown column stops it with a message in the log (`$(brew --prefix)/var/log/soyal-logger.log`). Run `soyal-logger --show-config` after editing to check the file.
+
 `--output-dir` and `--port`, or the environment variables `SOYAL_LOGGER_OUTPUT_DIR` and `SOYAL_LOGGER_CONFIG`, override the config file for a single run.
 
 ## Other commands
