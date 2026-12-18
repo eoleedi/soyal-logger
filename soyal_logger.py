@@ -783,14 +783,21 @@ def _install_paths():
 
 def restart_service():
     uid = os.getuid()
-    here = os.path.realpath(sys.argv[0])
-    brew = _brew()
-    if "/Cellar/soyal-logger/" in here and brew:
-        cmd = [brew, "services", "restart", "soyal-logger"]
-    elif os.path.exists(os.path.expanduser("~/Library/LaunchAgents/local.soyal-logger.plist")):
-        cmd = ["launchctl", "kickstart", "-k", "gui/%d/local.soyal-logger" % uid]
+    # a loaded launchd job (brew services or install.sh): restart it in place
+    for label in ("sh.brew.soyal-logger", "homebrew.mxcl.soyal-logger", "local.soyal-logger"):
+        if subprocess.call(["launchctl", "print", "gui/%d/%s" % (uid, label)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+            cmd = ["launchctl", "kickstart", "-k", "gui/%d/%s" % (uid, label)]
+            break
     else:
-        raise SystemExit("soyal-logger is not installed as a service (brew services start soyal-logger)")
+        # not loaded (e.g. after `brew services stop`): start it with Homebrew
+        here = os.path.realpath(sys.argv[0])
+        brew = _brew()
+        if "/Cellar/soyal-logger/" not in here or not brew:
+            raise SystemExit("soyal-logger is not installed as a service (brew services start soyal-logger)")
+        receipt = _read_json(os.path.join(here.split("/bin/")[0], "INSTALL_RECEIPT.json")) or {}
+        tap = (receipt.get("source") or {}).get("tap")
+        cmd = [brew, "services", "start", "%s/soyal-logger" % tap if tap else "soyal-logger"]
     print(" ".join(cmd))
     return subprocess.call(cmd)
 
