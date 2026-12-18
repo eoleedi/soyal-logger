@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 — 2026-12-18
+
+### Bug Fixes
+
+- Deleting the output folder (or `raw/`, `records/`, `attendance/`) while the service runs no longer crashes the connection and loses the next punch; folders and files are recreated on the next write.
+- A write that still fails (e.g. permission denied) is logged as an ERROR with the full event instead of dropping the connection, and a resent copy of that event is saved once writing works again.
+
 ## 0.2.0 — 2026-12-18
 
 - New `attendance` output format: one line per punch in a fixed layout, e.g.

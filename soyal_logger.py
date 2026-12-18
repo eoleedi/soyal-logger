@@ -39,7 +39,7 @@ import re
 import signal
 import sys
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 DEFAULT_CONFIG_PATH = "~/.config/soyal-logger/config.json"
 
@@ -346,6 +346,8 @@ class Store:
 
     @staticmethod
     def _append(path, text):
+        # recreate the folder if it was deleted while running
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a", encoding="utf-8", newline="") as f:
             f.write(text)
             f.flush()
@@ -355,11 +357,21 @@ class Store:
         if isinstance(data, (bytes, bytearray)):
             data = data.hex(" ").upper()
         line = "%s\t%s\t%s\t%s\n" % (now.isoformat(timespec="milliseconds"), peer, kind, data)
-        self._append(os.path.join(self.raw_dir, now.strftime("%Y-%m-%d") + ".log"), line)
+        try:
+            self._append(os.path.join(self.raw_dir, now.strftime("%Y-%m-%d") + ".log"), line)
+        except OSError as e:
+            # never drop the connection over a write error; keep the bytes in the service log
+            log.error("could not write raw log (%s): %s", e, line.rstrip("\n"))
 
     def _load_seen(self, day):
         """Events already written today (a controller may resend unacknowledged events)."""
         self._seen_day, self._seen = day, set()
+        try:
+            self._read_seen(day)
+        except (OSError, csv.Error) as e:
+            log.warning("could not read today's records for duplicate check: %s", e)
+
+    def _read_seen(self, day):
         p = os.path.join(self.rec_dir, day + ".csv")
         if os.path.exists(p):
             with open(p, encoding="utf-8-sig", newline="") as f:
@@ -375,15 +387,26 @@ class Store:
                         pass
 
     def record(self, now, rec):
+        """True = saved, False = duplicate, None = could not be written (logged as ERROR)."""
         day = now.strftime("%Y-%m-%d")
         if day != self._seen_day:
             self._load_seen(day)
         if rec["raw"] in self._seen:
             return False
         self._seen.add(rec["raw"])
+        try:
+            self._write(day, rec)
+        except OSError as e:
+            self._seen.discard(rec["raw"])        # let a resend be saved later
+            log.error("could not save event (%s): %s", e, json.dumps(rec, ensure_ascii=False))
+            return None
+        return True
+
+    def _write(self, day, rec):
         row = {k: rec.get(k, "") for k in CSV_FIELDS}
         if "csv" in self.formats:
             p = os.path.join(self.rec_dir, day + ".csv")
+            os.makedirs(self.rec_dir, exist_ok=True)
             new = not os.path.exists(p)
             # utf-8 with BOM so Excel shows Chinese names correctly
             with open(p, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as f:
@@ -398,7 +421,6 @@ class Store:
                          json.dumps(row, ensure_ascii=False) + "\n")
         if self.attendance:
             self.attendance.write(rec)
-        return True
 
 
 # --------------------------------------------------------------------------- server
@@ -424,12 +446,13 @@ class Collector:
             ev["peer"] = peer
             if not ev.get("event_name") and ev.get("function_code") in self.event_names:
                 ev["event_name"] = self.event_names[ev["function_code"]]
-            if self.store.record(now, ev):
+            saved = self.store.record(now, ev)
+            if saved:
                 log.info("event %s node=%s fc=%s %s user=%s card=%s alias=%s %s",
                          ev.get("event_time", "?"), ev.get("node", ""), ev.get("function_code", ""),
                          ev.get("event_code", ""), ev.get("user_address", ""), ev.get("card", ev.get("card_uid", "")),
                          ev.get("alias", ""), ev.get("event_name", ""))
-            else:
+            elif saved is False:
                 log.info("duplicate event ignored from %s", peer)
 
     async def handle_http(self, reader, writer, peer, buf):
